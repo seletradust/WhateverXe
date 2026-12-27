@@ -20680,14 +20680,25 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 			tglTransitionRecord(71,true,port,mapping.ddi,detail[2],p[0x11A],detail,sizeof(detail));
 		}
 	}
- tglAUXRecord(port,10,false,0,0,0);
+    tglAUXRecord(port,10,false,0,0,0);
 	SYSLOG("igfx", "TGL330 port-training enter");
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
-	const auto r = trainTGLPanel(port, request);
+    uint32_t r = kIOReturnError;
+    if (checkKernelArgument("-wex-dp-retry")) {
+        constexpr int kMaxRetries = 10;
+        for (int attempt = 0; attempt <= kMaxRetries; ++attempt) {
+            IOSleep(100);
+            r = trainTGLPanel(port, request);
+            if (r != uint32_t(kIOReturnError))
+                break;
+        }
+    } else {
+        r = trainTGLPanel(port, request);
+    }
 	tglTrainingScopes.leave(token);
- tglAUXRecord(port,10,true,r,0,0);
+    tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
 	static uint32_t count {};
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLQuietTrainingCalls",
@@ -20719,8 +20730,8 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
  tglAUXRecord(port,11,false,0,0,0);
 	auto caller = __builtin_return_address(0);
 	tglObservePath(nullptr, path, 3, false, 0, 0, caller);
-	const auto r = FunctionCast(wrapTGLLightUpDP, callbackXE->orgTGLLightUpDP)(controller, fb, path, timing);
- tglAUXRecord(port,11,true,r,0,0);
+    const auto r = FunctionCast(wrapTGLLightUpDP, callbackXE->orgTGLLightUpDP)(controller, fb, path, timing);
+     tglAUXRecord(port,11,true,r,0,0);
 	tglObservePath(nullptr, path, 3, true, r, 0, caller);
 	tglDPCDPublish();
 	return r;
@@ -22358,6 +22369,7 @@ uint32_t XE::trainTGLPanel(void *port,void *request) {
     slot.nextTableRate = -1;
     slot.automaticRateRemoved = false;
     const auto result = original(port,request);
+    IOLog("WEXDP trainTGLPanel: original returned 0x%x (trainingError=0x%x)\n", result, slot.trainingError);
     // Leave the current native plan intact through training. Once it has
     // returned, publish a qualified observation for native capability readers.
     const auto maximum = field<uint8_t>(port,maxRateCode);
