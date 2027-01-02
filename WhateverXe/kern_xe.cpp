@@ -15382,8 +15382,14 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
     if(display13FramebufferRequested){display13PanelPWMReady=adlsPanelPWMReady;adlsPanelPWMReady=false;}
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSPanelPWMReady",adlsPanelPWMReady);
     patcher.clearError();
-    // ADLS_PANEL_PWM_INSTALL_END
-   }
+    } else if (!adlsDisplaySelected && !display13FramebufferRequested) {
+        const char *brightness = "__ZN31AppleIntelFramebufferController14hwSetBacklightEj";
+        KernelPatcher::RouteRequest route {brightness, wrapTGLPanelBacklight, orgADLSPanelBacklight};
+        if (!patcher.routeMultiple(index, &route, 1, address, size)) {
+            SYSLOG("xe", "failed to route TGL panel backlight");
+        }
+        patcher.clearError();
+    }
 
 			if (tglActive) {
 				// TGL/Xe-LP has no dedicated eDP transcoder. Keep the allocated
@@ -15579,6 +15585,54 @@ void XE::wrapADLSPanelPWMEnable(void *access) {
   value|=s->adlsPanelPWM.polarity;
  }
  wrapTGLRegisterWrite(access,0xC8250,value);
+}
+uint32_t XE::wrapTGLPanelBacklight(void *controller, uint32_t brightness) {
+ auto s = callbackXE;
+ uint32_t ret = FunctionCast(wrapTGLPanelBacklight, s->orgADLSPanelBacklight)(controller, brightness);
+
+ if (s->tglActive && s->tglPortByDDI && s->orgTGLReadAUX && s->orgTGLWriteAUX) {
+  const uint32_t ddi = s->firmwarePorts.panel.ddi < 2 ? s->firmwarePorts.panel.ddi : 0;
+  auto port = reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi);
+  if (port) {
+   port->retain();
+   struct TGLAUX {
+    void *port;
+    bool read(uint32_t r, void *p, uint32_t n) { return XE::wrapTGLReadAUX(port, r, p, n) == 0; }
+    bool write(uint32_t r, void *p, uint32_t n) { return XE::wrapTGLWriteAUX(port, r, p, n) == 0; }
+   } transport{port};
+
+   EDPAuxBacklight::Caps caps;
+   if (EDPAuxBacklight::probe(transport, caps)) {
+    uint8_t preHdr[8] = {};
+    if (transport.read(0x340, preHdr, sizeof(preHdr)) && preHdr[4] != 0x90) {
+     // Unlock Intel vendor-specific eDP HDR/OLED DPCD range (0x340-0x35F)
+     uint8_t intelOUI[3] = { 0x00, 0xAA, 0x01 };
+     transport.write(0x300, intelOUI, sizeof(intelOUI));
+     IOSleep(10);
+
+     uint8_t init720[4] = { 0x00, 0x03, 0xFF, 0xFF };
+     transport.write(0x720, init720, sizeof(init720));
+
+     uint8_t hdr344[4] = { 0x90, 0x00, 0x00, 0x00 };
+     transport.write(0x344, hdr344, sizeof(hdr344));
+    }
+
+    uint32_t lum = (brightness * 400U + 32767U) / 65535U;
+    uint8_t val[4] = {
+     static_cast<uint8_t>(lum & 0xFF),
+     static_cast<uint8_t>((lum >> 8) & 0xFF),
+     static_cast<uint8_t>((lum >> 16) & 0xFF),
+     static_cast<uint8_t>((lum >> 24) & 0xFF)
+    };
+    if (transport.write(0x354, val, sizeof(val))) {
+     *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller) + 0xE58) = brightness;
+    }
+   }
+
+   port->release();
+  }
+ }
+ return ret;
 }
 
 bool XE::wrapTGLPanelPowerProperty(IORegistryEntry *framebuffer, const char *, OSObject *value) {
@@ -20685,7 +20739,9 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
-	const auto r = trainTGLPanel(port, request);
+	uint32_t r = trainTGLPanel(port, request);
+    if (r == uint32_t(kIOReturnError))
+        r = trainTGLPanel(port, request);
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
